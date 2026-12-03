@@ -1,0 +1,19 @@
+#!/bin/sh
+# Installed by install.sh as /etc/update-motd.d/90-exitail
+cur=$(/usr/local/sbin/exitail current 2>/dev/null)   # read-only: a login must not patch configs
+# The real exit IP, asked through the tunnel (plain curl would leave via the
+# host's own ISP). Some providers exit from a different IP than the endpoint.
+if [ -n "$cur" ]; then
+  ip=$(curl -s4 --max-time 3 --interface "$cur" https://ifconfig.me 2>/dev/null | grep -Ex '[0-9]{1,3}(\.[0-9]{1,3}){3}')
+  st="$cur, exit IP ${ip:-unknown (ifconfig.me did not answer)}"
+elif systemctl is-active -q exitail-killswitch 2>/dev/null; then st="NO TUNNEL UP - exit-node traffic blocked"
+else st="off - exit-node traffic uses the normal route"; fi
+cat <<TXT
+
+Exit-node VPN: $st
+  sudo exitail list          # configs, which is running
+  sudo exitail rotate        # random other tunnel now
+  sudo exitail use <name>    # specific tunnel
+  sudo exitail off           # EMERGENCY: undo all routing
+  journalctl -t exitail      # every switch, manual and timed
+TXT

@@ -1,0 +1,12 @@
+[Unit]
+Description=Rotate the exit-node VPN tunnel every @ROTATE_EVERY@
+
+[Timer]
+# Not OnBootSec: on a host up longer than the interval that is already in the
+# past when install.sh starts the timer, and the timer fires at once.
+OnActiveSec=@ROTATE_EVERY@
+OnUnitActiveSec=@ROTATE_EVERY@
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

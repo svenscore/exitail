@@ -1,0 +1,6 @@
+[Unit]
+Description=Rotate the exit-node VPN tunnel
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/exitail rotate

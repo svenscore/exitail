@@ -1,0 +1,313 @@
+#!/bin/sh
+# Route only what tailnet exit-node clients forward through this host out a
+# WireGuard tunnel, one tunnel at a time, rotating on a timer.
+#
+#   exitail boot              kill switch: drop exit-node traffic until a tunnel is up
+#   exitail up|down <iface>   wg-quick PostUp/PreDown hooks
+#   exitail use <name>        switch to <name>, make-before-break
+#   exitail rotate            switch to a random other config
+#   exitail list              configs, and which is running
+#   exitail current           name of the running config; changes nothing (the login banner uses it)
+#   exitail patch             patch new configs in $WG_DIR (list/use/rotate do this too)
+#   exitail prestart <name>   wg-quick@ ExecStartPre: patch, and refuse to start a config that is not ours
+#   exitail off               EMERGENCY UNDO: stop everything, remove every rule
+set -u
+umask 077   # configs and their backups hold private keys
+T=200; P=100
+WG_DIR=${WG_DIR:-/etc/wireguard}
+MARK=/usr/local/sbin/exitail   # our hooks call this; see normalized()
+NETSYS=${NETSYS:-/sys/class/net}
+LOCK=${LOCK:-/run/exitail.lock}
+HOLD=${HOLD:-/run/exitail.hold}   # names a tunnel coming up that must not take the route yet; see use()
+TIMER=${TIMER:-/etc/systemd/system/exitail-rotate.timer}   # says OnActiveSec=off when installed with ROTATE_EVERY=off
+WAIT=${WAIT:-20}    # seconds a new tunnel gets to complete a handshake
+R1="iif tailscale0 lookup main suppress_prefixlength 0"
+R2="iif tailscale0 lookup $T"
+MTU=${MTU:-1280}     # install.sh rewrites this default to its own MTU=
+IGNORE=${IGNORE:-}   # configs in $WG_DIR that are not ours, space-separated; install.sh rewrites this default to its own IGNORE=
+SETTLE=${SETTLE:-10} # leave a config alone until it is this many seconds old: it may still be copying
+
+# Only packets ARRIVING on tailscale0 and being FORWARDED are affected:
+#  - priority 0 (local table) still delivers anything addressed to this host;
+#  - priority $((P-1)): forwarded tailnet packets with a specific route in main
+#    (Docker bridges, directly attached networks) keep it -- main's DEFAULT route
+#    is ignored, so internet-bound packets fall through to...
+#  - priority $P: table $T, the tunnel, or a blackhole when none is up.
+# This host's own traffic, and Tailscale's own connections, never match.
+# Fails if ANY piece is missing: a kill switch that is half there must not
+# report success to systemd or to wg-quick.
+killswitch() {
+  rc=0
+  for v in -4 -6; do
+    [ $v = -6 ] && [ ! -e /proc/sys/net/ipv6 ] && continue   # kernel without IPv6: nothing to block
+    rules=$(ip $v rule show) || rc=1
+    # While tailscale0 does not exist (boot, tailscaled stopped) ip prints
+    # `iif tailscale0 [detached] lookup ...`: without this the match misses,
+    # the rule is added a second time, and that fails with "File exists".
+    rules=$(printf '%s\n' "$rules" | sed 's/\[detached\] //g')
+    case "$rules" in *"$R1"*) ;; *) ip $v rule add $R1 priority $((P - 1)) || rc=1 ;; esac
+    case "$rules" in *"$R2"*) ;; *) ip $v rule add $R2 priority $P || rc=1 ;; esac
+    ip $v route replace blackhole default metric 4096 table $T || rc=1
+  done
+  return $rc
+}
+nat_for() {
+  # Not sysctl(8): it reads the dot in an interface name like us.nyc as a path separator.
+  echo 2 > "/proc/sys/net/ipv4/conf/$1/rp_filter" || return 1
+  iptables -t nat -C POSTROUTING -o "$1" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "$1" -j MASQUERADE
+}
+route_to() {
+  ip route replace default dev "$1" table $T || return 1
+  ip -6 route replace default dev "$1" table $T 2>/dev/null || true   # a tunnel without v6 leaves the v6 blackhole in place
+}
+routed() {   # does table $T send exit-node traffic out this interface?
+  ip route show table $T 2>/dev/null | awk -v d="$1" '$1 == "default" && $2 == "dev" && $3 == d { ok = 1 } END { exit !ok }'
+}
+# Every switch, manual or timed, lands in one log: journalctl -t exitail
+say() { echo "$*"; logger -t exitail -- "$*" 2>/dev/null || true; }
+warn() { echo "$*" >&2; logger -t exitail -p user.warning -- "$*" 2>/dev/null || true; }
+# What a config of ours looks like: the provider's file with every hook,
+# Table= and DNS= line in [Interface] replaced by ours, our MTU, and a keepalive.
+# wg-quick reads keys and section names case-insensitively and the last Table=
+# wins, so match the same way: a provider's `postup =` would otherwise run as
+# root, and a `table = auto` would route the whole host into the VPN.
+# The key of a line is derived exactly as wg-quick derives it -- comment
+# stripped, cut at the first `=`, trimmed -- so that a line like
+# `[Interface]=x`, which wg-quick takes as a section header, is one here too.
+#
+# THE MTU (2026-10-15). wg-quick's default of 1420 broke every TLS handshake
+# from exit-node clients (ERR_SSL_PROTOCOL_ERROR): the TCP connection opened,
+# the first full-size packet vanished. Ping with DF up to 1420 inner bytes
+# still passed, so the path did not say why. 1280 fixed it, on two servers.
+# Each [Peer] is held back until its end, so that the keepalive goes to exactly
+# the peers that do not set one.
+# risk: exit-node clients' DNS is resolved by this host over its own uplink, not the tunnel, accepted because routing it would make the host's own DNS depend on the tunnel, revisit if clients need DNS privacy from the host's ISP.
+# Only tab, LF, CR and printable ASCII reach awk, and so the patched file: bash
+# (wg-quick) drops NUL bytes and, in a UTF-8 locale, trims Unicode spaces and
+# case-folds letters like U+0130 that awk reads as bytes -- `Post<NUL>Up =`,
+# `PostUp<U+2003>=` and `[<U+0130>nterface]` were hooks to wg-quick and not to us.
+normalized() {
+  LC_ALL=C tr -cd '\11\12\15\40-\176' < "$1" | awk -v mtu="$MTU" -v mark="$MARK" '
+    function flush(  i) {
+      if (n) {
+        print buf[1]
+        if (!ka) print "PersistentKeepalive = 25"
+        for (i = 2; i <= n; i++) print buf[i]
+      }
+      n = 0; ka = 0
+    }
+    { k = $0; sub(/#.*/, "", k); sub(/=.*/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); k = tolower(k) }
+    k ~ /^\[/ { flush(); iface = (k == "[interface]"); peer = (k == "[peer]") }
+    iface && k ~ /^(dns|table|mtu|preup|postup|predown|postdown)$/ { next }
+    peer { if (k == "persistentkeepalive") ka = 1; buf[++n] = $0; next }
+    { print }
+    iface && k ~ /^\[/ {
+      print "MTU = " mtu
+      print "Table = off"
+      print "PostUp = " mark " up %i"
+      print "PreDown = " mark " down %i"
+    }
+    END { flush() }
+  '
+}
+# wg-quick uses the file name as the interface name, and we word-split lists of them.
+NAMES="max 15 chars; letters, digits, _=+.- only; no spaces"
+# Not grep: it matches line by line, so a name with a newline in it would pass.
+valid() { case $1 in ''|.|..|*[!a-zA-Z0-9_=+.-]*) return 1 ;; esac; [ ${#1} -le 15 ]; }   # . and .. : the kernel refuses them, and $NETSYS/.. is a directory
+# The admin's own tunnels (IGNORE): never patched, listed, switched to or stopped.
+# Only the admin can say which these are: a provider's file cannot be trusted to.
+ignored() { valid "$1" || return 1; case " $IGNORE " in *" $1 "*) return 0 ;; esac; return 1; }
+patch_conf() {
+  f=$1
+  # A failed or empty rewrite (full disk) must never replace the config.
+  normalized "$f" > "$f.new" && [ -s "$f.new" ] ||
+    { rm -f "$f.new"; warn "could not patch $(basename "$f"); left as is"; return 1; }
+  cmp -s "$f" "$f.new" && { rm -f "$f.new"; return; }
+  if ! grep -Fq "$MARK" "$f"; then   # first patch: keep the provider's original
+    b="$f.bak-$(date +%Y%m%d%H%M%S)"; [ -e "$b" ] || cp -p "$f" "$b"   # never overwrite a backup
+    chmod 600 "$b"
+  fi
+  chmod 600 "$f.new"; mv "$f.new" "$f"
+  say "patched: $(basename "$f")" >&2
+}
+# A config dropped into $WG_DIR joins the pool on the next list/use/rotate:
+# no re-install. Unpatched, wg-quick would route the whole host through it.
+patch_new() {
+  [ -w "$WG_DIR" ] || return 0   # not root: nothing to patch with
+  exec 8>"$LOCK.patch"; flock 8
+  now=$(date +%s)
+  for f in "$WG_DIR"/*.conf; do
+    [ -f "$f" ] || continue
+    valid "$(basename "$f" .conf)" ||
+      { warn "skipping $(basename "$f"): rename it ($NAMES)"; continue; }
+    ignored "$(basename "$f" .conf)" && continue
+    [ $((now - $(stat -c %Y "$f"))) -ge "$SETTLE" ] || continue
+    patch_conf "$f"
+  done
+  exec 8>&-
+}
+# Only a config exactly as patch_conf leaves it is ours to start: not one that
+# merely mentions $MARK, nor one dropped in too recently to be patched yet.
+# `Table = off` is asked for by itself: normalized leaves a file with no
+# [Interface] section unchanged, and wg-quick's Table = auto would then apply.
+ours() { for f in "$WG_DIR"/*.conf; do n=$(basename "$f" .conf); [ -s "$f" ] && valid "$n" && ! ignored "$n" && grep -Fqx 'Table = off' "$f" && normalized "$f" | cmp -s - "$f" && echo "$n"; done; }
+marked() { for f in "$WG_DIR"/*.conf; do n=$(basename "$f" .conf); [ -f "$f" ] && valid "$n" && ! ignored "$n" && grep -Fq "$MARK" "$f" && echo "$n"; done; }
+# The running config: the one table $T routes to. Failing that (two up at once,
+# or one started outside exitail), the first that is up.
+current() {
+  up=""
+  for n in $(ours); do
+    [ -d "$NETSYS/$n" ] || continue
+    routed "$n" && { echo "$n"; return 0; }
+    [ -n "$up" ] || up=$n
+  done
+  if [ -n "$up" ]; then echo "$up"; fi
+}
+server() {   # the tunnel's resolved VPN server address, from WireGuard itself
+  wg show "$1" endpoints 2>/dev/null | awk 'NR == 1 { print $2 }' | sed 's/:[0-9]*$//; s/^\[//; s/\]$//'
+}
+handshaken() {   # a handshake within the last 3 minutes
+  now=$(date +%s)
+  wg show "$1" latest-handshakes 2>/dev/null | awk -v now="$now" '$2 > 0 && now - $2 < 180 { ok = 1 } END { exit !ok }'
+}
+
+# Interrupted mid-switch (Ctrl-C, or `off` stopping a timed rotate): do not
+# leave a second tunnel up and enabled next to the one carrying traffic.
+pending=""
+abort() {
+  trap '' INT TERM HUP
+  if [ -n "$pending" ]; then
+    warn "interrupted: taking $pending back down"
+    systemctl disable --now "wg-quick@$pending" 2>/dev/null
+  fi
+  rm -f "$HOLD"
+  exit 130
+}
+
+use() {
+  new=$1; old=$(current)
+  valid "$new" || { warn "usage: $0 use <name>   (see: $0 list)"; return 1; }
+  case " $(ours | tr '\n' ' ') " in *" $new "*) ;; *) warn "no patched config named $new in $WG_DIR"; return 1 ;; esac
+  if [ "$new" = "$old" ]; then
+    if routed "$new"; then
+      # A second tunnel left up beside it (both enabled across a reboot) goes down.
+      for n in $(marked); do
+        [ "$n" != "$new" ] && [ -d "$NETSYS/$n" ] && systemctl disable --now "wg-quick@$n" 2>/dev/null
+      done
+      say "already on $new"; return 0
+    fi
+    # Up, but not carrying exit-node traffic: started from its config as it was
+    # before patching, or outside exitail. Start it again, properly.
+    warn "$new is up but exit-node traffic is not routed to it: restarting it"
+    systemctl disable --now "wg-quick@$new" 2>/dev/null
+    [ -d "$NETSYS/$new" ] && wg-quick down "$new"
+    old=""
+  fi
+  # Make-before-break: while $old carries traffic, $new's PostUp (`exitail up`)
+  # sets up NAT but leaves the route alone, because $HOLD names it. The route
+  # moves only once $new has a handshake. With no $old there is nothing to
+  # keep working, and `up` routes at once, as it does at boot.
+  rm -f "$HOLD"; [ -n "$old" ] && echo "$new" > "$HOLD"
+  pending=$new
+  systemctl enable --now "wg-quick@$new" || {
+    systemctl disable --now "wg-quick@$new" 2>/dev/null   # a failed start must not stay enabled for the next boot
+    rm -f "$HOLD"; pending=""
+    return 1
+  }
+  i=0
+  while ! handshaken "$new"; do
+    i=$((i + 1))
+    if [ $i -ge "$WAIT" ]; then
+      warn "$new: no handshake in ${WAIT}s, staying on ${old:-nothing}"
+      systemctl disable --now "wg-quick@$new"
+      rm -f "$HOLD"; pending=""
+      return 1
+    fi
+    sleep 1
+  done
+  rm -f "$HOLD"
+  route_to "$new" || {
+    warn "$new: could not route to it, staying on ${old:-nothing}"
+    systemctl disable --now "wg-quick@$new"
+    pending=""
+    return 1
+  }
+  trap '' INT TERM HUP; pending=""   # switched: finish taking the others down
+  for n in $(marked); do [ "$n" = "$new" ] || systemctl disable --now "wg-quick@$n" 2>/dev/null; done
+  say "now on $new, server $(server "$new") (was ${old:-nothing})"
+}
+
+rotate() {
+  cur=$(current)
+  for n in $(ours | grep -vxF -e "${cur:-}" | shuf); do
+    use "$n" && return 0
+  done
+  warn "rotate: no other config came up; staying on ${cur:-nothing}"
+  return 1
+}
+
+case "${1:-}" in
+  boot) killswitch ;;
+  up) ignored "$2" && exit 0   # patched before it was ignored and not restored: its hooks do nothing
+    killswitch && nat_for "$2" && { [ "$(cat "$HOLD" 2>/dev/null)" = "$2" ] || route_to "$2"; } ;;
+  down)
+    ip route del default dev "$2" table $T 2>/dev/null
+    ip -6 route del default dev "$2" table $T 2>/dev/null
+    iptables -t nat -D POSTROUTING -o "$2" -j MASQUERADE 2>/dev/null
+    true ;;
+  use|rotate)
+    patch_new
+    exec 9>"$LOCK"; flock 9   # the timer and a manual switch never race
+    trap abort INT TERM HUP
+    # `off` disabled the boot kill switch and the timer. A tunnel brought back
+    # without them looks healthy until the next reboot, when exit-node traffic
+    # takes the host's own route until (or unless) the tunnel comes up.
+    systemctl enable -q --now exitail-killswitch.service ||
+      { warn "$1: could not enable the boot kill switch; re-run install.sh"; exit 1; }
+    if [ "$1" = use ]; then use "${2:-}"; else rotate; fi || exit 1
+    # Only after a switch that worked (install.sh keeps the timer stopped until
+    # then), and not when it was installed with ROTATE_EVERY=off.
+    grep -q '^OnActiveSec=off$' "$TIMER" 2>/dev/null || systemctl enable -q --now exitail-rotate.timer ||
+      warn "$1: could not start the rotation timer; re-run install.sh" ;;
+  off)
+    # Back to exactly how the host routed before install. Safe to run any time,
+    # and more than once. Exit-node traffic then leaves via the normal route.
+    systemctl disable --now exitail-rotate.timer exitail-killswitch.service 2>/dev/null
+    systemctl stop exitail-rotate.service 2>/dev/null   # a timed rotate in flight would bring a tunnel back up
+    # So would a manual use/rotate in another terminal: its next tunnel's PostUp
+    # re-adds the kill switch. TERM runs its abort(), which takes that tunnel down.
+    # Anchored to how the script itself runs (sudo's child is `/bin/sh .../exitail use x`),
+    # so an ssh client or editor whose command line mentions it is left alone.
+    pkill -TERM -f '^(/bin/)?sh [^ ]*exitail (use|rotate)( |$)' 2>/dev/null
+    exec 9>"$LOCK"; flock -w 30 9 || warn "off: another exitail is still switching; going ahead anyway"
+    # Again, now that it holds the lock: a switch already past its point of no
+    # return ignores TERM and, on finishing, re-enables the timer (and maybe the kill switch).
+    systemctl disable --now exitail-rotate.timer exitail-killswitch.service 2>/dev/null
+    rm -f "$HOLD"
+    for n in $(marked); do systemctl disable --now "wg-quick@$n" 2>/dev/null; done
+    for v in -4 -6; do
+      while ip $v rule del $R1 priority $((P - 1)) 2>/dev/null; do :; done   # ours only, not whatever else sits at that priority
+      while ip $v rule del $R2 priority $P 2>/dev/null; do :; done
+      ip $v route flush table $T 2>/dev/null
+    done
+    for n in $(marked); do
+      while iptables -t nat -D POSTROUTING -o "$n" -j MASQUERADE 2>/dev/null; do :; done
+    done
+    say "off: exit-node traffic uses the normal route again" ;;
+  patch) patch_new ;;
+  # Every start of wg-quick@<name>, including at boot, goes through here (install.sh
+  # adds the drop-in). A provider file copied over a running tunnel's config would
+  # otherwise start unpatched on the next boot: Table=auto pulls the whole host into
+  # the VPN, and its PostUp runs as root. SETTLE=0: whoever starts a unit means it.
+  # An ignored config starts exactly as it did before exitail: refusing it would
+  # lock out an admin who reaches the host through it.
+  prestart)
+    ignored "${2:-}" && exit 0
+    SETTLE=0; patch_new
+    ours | grep -qxF -e "${2:-}" || { warn "refusing to start ${2:-}: $WG_DIR/${2:-}.conf is not patched by exitail"; exit 1; } ;;
+  current) current ;;
+  routed) routed "$2" ;;   # for install.sh: is <iface> the one table $T routes to?
+  valid) valid "${2:-}" || { echo "rename ${2:-}.conf ($NAMES)" >&2; exit 1; } ;;   # for install.sh and tests
+  list) patch_new; cur=$(current); for n in $(ours); do [ "$n" = "$cur" ] && echo "$n  (running, server $(server "$n"))" || echo "$n"; done ;;
+  *) echo "usage: $0 boot | up|down <iface> | use <name> | rotate | list | current | patch | prestart <name> | off" >&2; exit 2 ;;
+esac
